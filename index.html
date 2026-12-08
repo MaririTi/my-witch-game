@@ -1,0 +1,1081 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0d0716">
+<title>Волшебная палочка старосты</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;background:#0d0716;overflow:hidden;
+    -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;
+    touch-action:none;overscroll-behavior:none;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;}
+  canvas{image-rendering:pixelated;image-rendering:crisp-edges;display:block;touch-action:none;}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+"use strict";
+
+/* ============================================================
+   1. КОНСТАНТЫ
+   ============================================================ */
+const W = 180, H = 320;
+const FIELD_TOP = 158;          // верхняя граница «земли» (нижние 2/4 экрана)
+const FIELD_MIN_Y = FIELD_TOP + 8;
+const FIELD_MAX_Y = H - 14;
+
+const HERO_SPD   = 72;
+const STRIKE_R   = 22;
+const CD         = 0.25;
+const FLEE_MUL   = 0.8;
+const STAGE_SIZE = [16, 12, 8, 5, 2];
+const MAX_STAGE  = 5;
+
+const SKINS = [
+  {name:'Амелия',   hair:'#ff8fc8', hairD:'#c9568f', dress:'#8ff0c8', dressD:'#4fb899', accent:'#ff3f8f', detail:'bow',      xp:3, flee:false},
+  {name:'Бри',      hair:'#7fd6ff', hairD:'#3f9cc9', dress:'#ffd94a', dressD:'#c9a020', accent:'#ff8a3f', detail:'pigtails', xp:3, flee:false},
+  {name:'Виолетта', hair:'#b58cff', hairD:'#7a4fcc', dress:'#f2f2ff', dressD:'#b8b8d0', accent:'#6a4fd0', detail:'glasses',  xp:4, flee:false},
+  {name:'Грета',    hair:'#7fe07f', hairD:'#3fa03f', dress:'#ff9f4a', dressD:'#c97020', accent:'#ffffff', detail:'hat',      xp:4, flee:false},
+  {name:'Далия',    hair:'#ff9a4a', hairD:'#c96020', dress:'#4a8cff', dressD:'#2a5cc9', accent:'#ffd94a', detail:'cape',     xp:5, flee:false},
+  {name:'Ева',      hair:'#e8e8f5', hairD:'#a8a8c0', dress:'#2a2a3a', dressD:'#14141f', accent:'#8a8aff', detail:'umbrella', xp:5, flee:true},
+  {name:'Жанна',    hair:'#ffe04a', hairD:'#c9a820', dress:'#ff4a4a', dressD:'#c92020', accent:'#ffd94a', detail:'belt',     xp:6, flee:true},
+  {name:'Зара',     hair:'#4affd9', hairD:'#20a890', dress:'#b58cff', dressD:'#7a4fcc', accent:'#ffe04a', detail:'crescent', xp:7, flee:true},
+  {name:'Ирис',     hair:'#2a1a2a', hairD:'#100810', dress:'#8a1020', dressD:'#4a0810', accent:'#ff2f6f', detail:'hood',     xp:8, flee:true},
+];
+
+const SPD = [
+  [14,16,18,21,24],
+  [15,17,20,23,26],
+  [17,20,22,26,29],
+  [18,21,23,27,31],
+  [21,24,27,32,36],
+  [24,28,31,36,41],
+  [27,31,35,41,46],
+  [36,41,47,54,61],
+  [41,47,54,62,70],
+];
+const REG = [
+  [0.10,0.14,0.19,0.25,0.32],
+  [0.12,0.16,0.22,0.30,0.38],
+  [0.15,0.20,0.28,0.38,0.48],
+  [0.18,0.24,0.33,0.45,0.58],
+  [0.22,0.30,0.41,0.55,0.70],
+  [0.26,0.35,0.48,0.65,0.83],
+  [0.30,0.41,0.56,0.75,0.96],
+  [0.40,0.54,0.74,0.99,1.27],
+  [0.50,0.67,0.92,1.24,1.60],
+];
+const REG_DELAY  = [0.9, 0.8, 0.65, 0.5, 0.35];
+const LEVEL_NAMES = ['Магический луг','Замковый зал','Ночное небо','Звёздная башня','Лунный трон'];
+const WAVES = [[0,1,2],[3,4],[5,6],[7,8]];
+
+/* ============================================================
+   2. УТИЛИТЫ
+   ============================================================ */
+const cv = document.getElementById('c');
+cv.width = W; cv.height = H;
+const ctx = cv.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+const clamp = (v,a,b)=> v<a?a:(v>b?b:v);
+const rnd   = (a,b)=> a + Math.random()*(b-a);
+const lerp  = (a,b,t)=> a + (b-a)*t;
+
+function px(x,y,w,h,c){
+  ctx.fillStyle = c;
+  ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+}
+function ring(cx,cy,r,color){
+  ctx.fillStyle = color;
+  let x=r, y=0, err=1-r;
+  while(x>=y){
+    const pts=[[x,y],[y,x],[-y,x],[-x,y],[-x,-y],[-y,-x],[y,-x],[x,-y]];
+    for(let i=0;i<pts.length;i++) ctx.fillRect(Math.round(cx+pts[i][0]), Math.round(cy+pts[i][1]),1,1);
+    y++;
+    if(err<0) err += 2*y+1; else { x--; err += 2*(y-x)+1; }
+  }
+}
+function haptic(type){
+  try{
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if(tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred(type || 'light');
+  }catch(e){}
+}
+
+/* ============================================================
+   3. ТЕКСТ (читаемый, с игровой обводкой)
+   ============================================================ */
+function text(str, x, y, size, color, align, outline) {
+  ctx.font = 'bold ' + size + 'px "Arial", "Helvetica", sans-serif';
+  ctx.textAlign = align || 'left';
+  ctx.textBaseline = 'middle';
+
+  const dx = Math.round(x);
+  const dy = Math.round(y);
+
+  const oc = outline === undefined ? '#0a0510' : outline;
+  if (oc) {
+    ctx.fillStyle = oc;
+    const offsets = [[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[1,-1],[-1,1],[1,-1]];
+    for (let i=0; i<offsets.length; i++) {
+      ctx.fillText(str, dx + offsets[i][0], dy + offsets[i][1]);
+    }
+  }
+
+  ctx.fillStyle = color;
+  ctx.fillText(str, dx, dy);
+}
+
+/* ============================================================
+   4. СПРАЙТЫ
+   ============================================================ */
+function makeSprite(builder){
+  const c = document.createElement('canvas');
+  c.width = 16; c.height = 16;
+  const g = c.getContext('2d');
+  g.imageSmoothingEnabled = false;
+  const p = (x,y,w,h,col)=>{ g.fillStyle = col; g.fillRect(x,y,w,h); };
+  builder(p);
+  return c;
+}
+
+function buildEnemySprite(sk){
+  return makeSprite(p=>{
+    const H_ = sk.hair, HD = sk.hairD, D = sk.dress, DD = sk.dressD, A = sk.accent;
+    const SKIN = '#ffd9b8', EYE = '#2a1a3a';
+
+    p(3,1,10,12,HD);
+    if(sk.detail==='pigtails'){ p(1,3,2,7,H_); p(13,3,2,7,H_); }
+    if(sk.detail==='cape'){ p(2,9,3,6,DD); p(11,9,3,6,DD); }
+    if(sk.detail==='umbrella'){ p(9,0,5,1,'#2a2a3a'); p(11,1,1,4,'#2a2a3a'); }
+
+    p(5,4,6,5,SKIN);
+    p(4,2,8,2,H_);
+    p(4,4,1,4,H_); p(11,4,1,4,H_);
+    p(6,6,1,1,EYE); p(9,6,1,1,EYE);
+
+    if(sk.detail==='glasses'){
+      p(5,5,2,2,'#e8e8ff'); p(9,5,2,2,'#e8e8ff');
+      p(6,6,1,1,EYE); p(9,6,1,1,EYE);
+    }
+
+    p(4,9,8,5,D);
+    p(3,12,10,2,D);
+    p(4,9,8,1,DD);
+
+    if(sk.detail==='belt') p(3,11,10,1,A);
+    if(sk.detail==='bow'){ p(6,10,1,1,A); p(9,10,1,1,A); p(7,11,2,1,A); }
+    if(sk.detail==='hat'){ p(3,0,10,2,DD); p(7,0,2,1,'#ffffff'); }
+    if(sk.detail==='crescent'){ p(6,0,4,1,A); p(5,1,1,1,A); p(10,1,1,1,A); }
+    if(sk.detail==='hood'){ p(3,0,10,3,DD); p(5,3,6,1,DD); }
+
+    p(3,10,1,3,SKIN); p(12,10,1,3,SKIN);
+    p(5,14,2,2,SKIN); p(9,14,2,2,SKIN);
+    p(5,15,2,1,'#2a1a3a'); p(9,15,2,1,'#2a1a3a');
+  });
+}
+
+function buildHeroSprite(frame){
+  return makeSprite(p=>{
+    const H_='#e8dcff', HD='#a894d0', D='#b58cff', G='#ffd24a', SKIN='#ffd9b8';
+
+    p(3,3,10,11,HD);
+    p(5,4,6,5,SKIN);
+    p(4,2,8,2,H_);
+    p(4,4,1,4,H_); p(11,4,1,4,H_);
+    p(6,6,1,1,'#3a2a5a'); p(9,6,1,1,'#3a2a5a');
+
+    p(4,1,8,1,G);
+    p(4,0,1,1,G); p(7,0,1,1,G); p(11,0,1,1,G);
+    p(8,1,1,1,'#ff4f9f');
+
+    p(4,9,8,5,D);
+    p(3,12,10,2,D);
+    p(4,9,8,1,'#ffffff');
+
+    p(3,10,1,3,SKIN); p(12,10,1,3,SKIN);
+
+    if(frame===0){ p(5,14,2,2,SKIN); p(9,14,2,2,SKIN); }
+    else         { p(4,14,2,2,SKIN); p(10,14,2,2,SKIN); }
+    p(5,15,2,1,'#6a4fa0'); p(9,15,2,1,'#6a4fa0');
+  });
+}
+
+const enemySprites = SKINS.map(buildEnemySprite);
+const heroSprites  = [buildHeroSprite(0), buildHeroSprite(1)];
+
+/* ============================================================
+   5. ФОНЫ
+   ============================================================ */
+function disc(g,cx,cy,rad,col){
+  g.fillStyle = col;
+  for(let y=-rad;y<=rad;y++) for(let x=-rad;x<=rad;x++)
+    if(x*x+y*y <= rad*rad) g.fillRect(cx+x, cy+y, 1, 1);
+}
+
+function buildBG(lvl){
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const g = c.getContext('2d');
+  g.imageSmoothingEnabled = false;
+  const q = (x,y,w,h,col)=>{ g.fillStyle=col; g.fillRect(Math.round(x),Math.round(y),Math.round(w),Math.round(h)); };
+
+  let seed = lvl*99991 + 7;
+  const r = ()=>{ seed = (seed*1103515245 + 12345) & 0x7fffffff; return seed/0x7fffffff; };
+  const TOP = FIELD_TOP;
+
+  if(lvl === 1){
+    q(0,0,W,TOP,'#8fd0f0');
+    q(0,62,W,52,'#a8e0f8');
+    q(0,112,W,TOP-112,'#c8eeff');
+    for(let i=0;i<7;i++){
+      const x=r()*W, y=12+r()*90;
+      q(x,y,12+r()*14,4,'#ffffff');
+      q(x+3,y-3,8+r()*8,4,'#ffffff');
+      q(x+6,y-6,5+r()*5,4,'#f2f9ff');
+    }
+    q(0,TOP-22,60,22,'#7fc47f');
+    q(46,TOP-32,76,32,'#7fc47f');
+    q(104,TOP-18,76,18,'#7fc47f');
+    q(0,TOP-10,W,10,'#6fb86f');
+
+    q(0,TOP,W,H-TOP,'#5ab04a');
+    q(0,TOP,W,3,'#6ac85a');
+    q(0,TOP+3,W,3,'#4a9a3a');
+    for(let i=0;i<100;i++){
+      const x=r()*W, y=TOP+9+r()*(H-TOP-12);
+      q(x,y,1,3,'#4a9a3a');
+    }
+    for(let i=0;i<80;i++){
+      const x=r()*W, y=TOP+9+r()*(H-TOP-12);
+      const col=['#ffffff','#ffd94a','#ff8fc8','#b58cff','#8ff0c8'][Math.floor(r()*5)];
+      q(x,y,1,1,col); q(x+1,y+1,1,1,col);
+    }
+  }
+  else if(lvl === 2){
+    q(0,0,W,TOP,'#3a3350');
+    for(let y=0;y<TOP;y+=11){
+      const off = (Math.floor(y/11)%2) ? 10 : 0;
+      for(let x=-10;x<W+10;x+=20) q(x+off,y,19,10,'#453d5e');
+    }
+    q(64,14,52,74,'#1a1428');
+    q(68,18,44,66,'#6a8ad0');
+    q(88,18,2,66,'#1a1428');
+    q(68,48,44,2,'#1a1428');
+    for(let i=0;i<12;i++) q(72+r()*36, 22+r()*58, 1,1,'#c8e8ff');
+
+    q(0,0,14,H,'#2a2440');
+    q(14,0,2,H,'#1e1830');
+    q(W-14,0,14,H,'#2a2440');
+    q(W-16,0,2,H,'#1e1830');
+
+    q(0,TOP,W,H-TOP,'#5a4a6a');
+    q(0,TOP,W,3,'#7a6a8a');
+    q(0,TOP+3,W,2,'#4a3a5a');
+    for(let y=TOP+8;y<H;y+=14){
+      const off = (Math.floor((y-TOP)/14)%2) ? 11 : 0;
+      for(let x=-12;x<W+12;x+=22) q(x+off,y,21,1,'#4a3a5a');
+    }
+  }
+  else {
+    q(0,0,W,TOP,'#0d0a22');
+    q(0,92,W,TOP-92,'#151030');
+    for(let i=0;i<120;i++){
+      const x=Math.floor(r()*W), y=Math.floor(r()*TOP);
+      const col=['#ffffff','#c8d0ff','#8a9aff','#fff0b0'][Math.floor(r()*4)];
+      q(x,y,1,1,col);
+    }
+    if(lvl===3){
+      disc(g,138,38,15,'#f0f0d0');
+      disc(g,144,34,13,'#0d0a22');
+    }
+    if(lvl===4){
+      disc(g,40,34,10,'#e8e8c0');
+      q(118,10,34,TOP-10,'#1a1430');
+      q(124,0,22,14,'#1a1430');
+      q(128,26,4,10,'#2a2248');
+      q(142,26,4,10,'#2a2248');
+      q(134,52,8,10,'#2a2248');
+    }
+    if(lvl===5){
+      disc(g,90,52,26,'#f5f0d0');
+      disc(g,102,42,22,'#0d0a22');
+      q(58,126,64,10,'#241a40');
+      q(64,116,52,10,'#241a40');
+      q(84,96,12,20,'#241a40');
+      q(76,92,28,8,'#241a40');
+    }
+    q(0,TOP,W,H-TOP,'#1a1430');
+    q(0,TOP,W,2,'#2a2050');
+    q(0,TOP+2,W,2,'#120e24');
+    for(let i=0;i<80;i++){
+      const x=r()*W, y=TOP+7+r()*(H-TOP-10);
+      q(x,y,1,2,'#2a2050');
+    }
+    for(let i=0;i<30;i++){
+      const x=r()*W, y=TOP+9+r()*(H-TOP-14);
+      q(x,y,1,1,['#3a2f66','#4a3f86','#2f6a5a'][Math.floor(r()*3)]);
+    }
+  }
+  return c;
+}
+
+const bgCache = [1,2,3,4,5].map(buildBG);
+
+/* ============================================================
+   6. СОСТОЯНИЕ
+   ============================================================ */
+let state = 'menu';
+let level = 1;
+let unlocked = parseInt(localStorage.getItem('wp_unlocked') || '1', 10);
+if(isNaN(unlocked) || unlocked < 1) unlocked = 1;
+
+const hero = {
+  x:90, y:250, face:1, cd:0, swing:0, glow:0,
+  energy:0, target:null, walkT:0, jumpY:0
+};
+
+let enemies = [];
+let parts = [];
+let drag = { active:false, dx:0, dy:0 };
+let pointer = { down:false, sx:0, sy:0, x:0, y:0, dragged:false, t:0 };
+let keys = {};
+let waveIdx = 0;
+let gameTime = 0;
+let won = false, winT = 0, winConfetti = false;
+let hintOn = false, hintTime = 0;
+let hitAreas = [];
+
+/* ============================================================
+   7. ЛОГИКА
+   ============================================================ */
+function startGame(lv){
+  level = clamp(lv, 1, 5);
+  hero.x = 90; hero.y = 250; hero.face = 1;
+  hero.cd = 0; hero.swing = 0; hero.glow = 0;
+  hero.energy = 0; hero.target = null; hero.walkT = 0; hero.jumpY = 0;
+
+  enemies = [];
+  for(let i=0;i<9;i++){
+    const sk = SKINS[i];
+    enemies.push({
+      idx:i, name:sk.name,
+      hair:sk.hair, hairD:sk.hairD, dress:sk.dress, dressD:sk.dressD,
+      accent:sk.accent, detail:sk.detail,
+      sprite: enemySprites[i],
+      flee: sk.flee,
+      maxXp: sk.xp,
+      xp: sk.xp,
+      speed: SPD[i][level-1],
+      regen: REG[i][level-1],
+      stage: 0,
+      x: rnd(24, W-24), y: rnd(FIELD_MIN_Y+14, FIELD_MAX_Y-30),
+      tx:0, ty:0, wt:0,
+      lastHit: 0, stun: 0, shrink: 0,
+      fleeDir: Math.random()<0.5 ? 1 : -1,
+      flipCd: 0,
+      active: false, dead: false
+    });
+  }
+
+  parts = [];
+  waveIdx = 0;
+  spawnWave(0);
+  gameTime = 0;
+  won = false; winT = 0; winConfetti = false;
+  drag.active = false; pointer.down = false;
+  state = 'play';
+
+  hintOn = (level === 1 && !localStorage.getItem('wp_hint'));
+  hintTime = 0;
+}
+
+function spawnWave(n){
+  const group = WAVES[n];
+  if(!group) return;
+  for(let k=0;k<group.length;k++){
+    const e = enemies[group[k]];
+    e.active = true;
+    let tries = 0;
+    do{
+      e.x = rnd(24, W-24);
+      e.y = rnd(FIELD_MIN_Y+14, FIELD_MAX_Y-40);
+      tries++;
+    } while(Math.hypot(e.x-hero.x, e.y-hero.y) < 70 && tries < 40);
+    e.tx = e.x; e.ty = e.y; e.wt = rnd(1,3);
+  }
+}
+
+function strike(target){
+  hero.cd = CD;
+  hero.swing = 0.3;
+  hero.glow = 0.22;
+  hero.face = target.x >= hero.x ? 1 : -1;
+
+  const handX = hero.x + hero.face*5;
+  const handY = hero.y + 2;
+  spawnSparks(handX + hero.face*8, handY + 4, target.hair);
+
+  damage(target, 1);
+  haptic('light');
+
+  if(hintOn){ hintOn = false; localStorage.setItem('wp_hint','1'); }
+}
+
+function damage(e, amt){
+  if(e.dead) return;
+  e.xp -= amt;
+  e.stun = 0.15;
+  e.lastHit = REG_DELAY[level-1];
+  hero.energy = Math.min(100, hero.energy + 4);
+
+  if(e.xp <= 0){
+    e.stage++;
+    hero.energy = Math.min(100, hero.energy + 5);
+    spawnPoof(e.x, e.y, e.hair, 8);
+    haptic('medium');
+
+    if(e.stage >= MAX_STAGE){
+      e.dead = true;
+      spawnPoof(e.x, e.y, e.hair, 18);
+      if(hero.target === e) hero.target = null;
+    } else {
+      e.xp = e.maxXp;
+      e.shrink = 0.12;
+    }
+  }
+}
+
+function spawnSparks(x,y,color){
+  for(let i=0;i<6;i++){
+    const a = rnd(0, Math.PI*2), s = rnd(22, 62);
+    parts.push({
+      x:x, y:y, vx:Math.cos(a)*s, vy:Math.sin(a)*s-18,
+      life:0.35, max:0.35, col: Math.random()<0.5 ? '#ffd94a' : '#ffffff',
+      sz:1, g:70
+    });
+  }
+}
+function spawnPoof(x,y,color,n){
+  for(let i=0;i<n;i++){
+    const a = rnd(0, Math.PI*2), s = rnd(12, 48);
+    parts.push({
+      x:x, y:y, vx:Math.cos(a)*s, vy:Math.sin(a)*s-16,
+      life:0.5, max:0.5, col:color, sz: Math.random()<0.4 ? 2 : 1, g:40
+    });
+  }
+}
+function updateParts(dt){
+  for(let i=parts.length-1;i>=0;i--){
+    const p = parts[i];
+    p.life -= dt;
+    if(p.life <= 0){ parts.splice(i,1); continue; }
+    p.x += p.vx*dt;
+    p.vy += p.g*dt;
+    p.y += p.vy*dt;
+  }
+}
+function drawParts(){
+  for(let i=0;i<parts.length;i++){
+    const p = parts[i];
+    ctx.globalAlpha = Math.max(0, p.life/p.max);
+    px(p.x, p.y, p.sz, p.sz, p.col);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function updateHero(dt){
+  if(hero.cd > 0) hero.cd -= dt;
+  if(hero.swing > 0) hero.swing -= dt;
+  if(hero.glow > 0) hero.glow -= dt;
+
+  let dx = 0, dy = 0;
+  const kx = (keys['ArrowLeft']||keys['KeyA'] ? -1:0) + (keys['ArrowRight']||keys['KeyD'] ? 1:0);
+  const ky = (keys['ArrowUp']||keys['KeyW'] ? -1:0) + (keys['ArrowDown']||keys['KeyS'] ? 1:0);
+
+  if(kx || ky){
+    dx = kx; dy = ky; hero.target = null;
+  } else if(drag.active){
+    dx = drag.dx; dy = drag.dy; hero.target = null;
+  } else if(hero.target && !hero.target.dead){
+    const t = hero.target;
+    const ddx = t.x - hero.x, ddy = t.y - hero.y;
+    const d = Math.hypot(ddx, ddy) || 1;
+    if(d > STRIKE_R*0.72){ dx = ddx/d; dy = ddy/d; }
+  }
+
+  const len = Math.hypot(dx, dy);
+  if(len > 0.01){
+    dx /= len; dy /= len;
+    hero.x = clamp(hero.x + dx*HERO_SPD*dt, 14, W-14);
+    hero.y = clamp(hero.y + dy*HERO_SPD*dt, FIELD_MIN_Y, FIELD_MAX_Y);
+    hero.walkT += dt;
+    if(Math.abs(dx) > 0.2) hero.face = dx > 0 ? 1 : -1;
+  } else {
+    hero.walkT = 0;
+  }
+
+  if(hero.cd <= 0){
+    let best = null, bd = 1e9;
+    for(let i=0;i<enemies.length;i++){
+      const e = enemies[i];
+      if(!e.active || e.dead) continue;
+      const d = Math.hypot(e.x-hero.x, e.y-hero.y);
+      const r = (e === hero.target) ? STRIKE_R : 16;
+      if(d <= r && d < bd){ bd = d; best = e; }
+    }
+    if(best) strike(best);
+  }
+}
+
+function updateEnemy(e, dt){
+  if(e.stun > 0) e.stun -= dt;
+  if(e.shrink > 0) e.shrink -= dt;
+  if(e.flipCd > 0) e.flipCd -= dt;
+
+  if(e.lastHit > 0) e.lastHit -= dt;
+  else if(e.xp < e.maxXp) e.xp = Math.min(e.maxXp, e.xp + e.regen*dt);
+
+  if(e.stun > 0) return;
+
+  const dxh = e.x - hero.x, dyh = e.y - hero.y;
+  const dH = Math.hypot(dxh, dyh) || 1;
+  const flee = e.flee || dH < 44;
+
+  let vx, vy, sp;
+  if(flee){
+    const a = Math.atan2(dyh, dxh) + e.fleeDir*0.45;
+    vx = Math.cos(a); vy = Math.sin(a);
+    sp = e.speed * FLEE_MUL;
+  } else {
+    e.wt -= dt;
+    if(e.wt <= 0 || Math.hypot(e.tx-e.x, e.ty-e.y) < 8){
+      e.tx = rnd(20, W-20);
+      e.ty = rnd(FIELD_MIN_Y+10, FIELD_MAX_Y);
+      e.wt = rnd(1.5, 3.5);
+    }
+    const ax = e.tx-e.x, ay = e.ty-e.y, d = Math.hypot(ax,ay) || 1;
+    vx = ax/d; vy = ay/d; sp = e.speed;
+  }
+
+  let nx = e.x + vx*sp*dt;
+  let ny = e.y + vy*sp*dt;
+
+  let wall = false;
+  if(nx < 16){ nx = 16; wall = true; }
+  if(nx > W-16){ nx = W-16; wall = true; }
+  if(ny < FIELD_MIN_Y){ ny = FIELD_MIN_Y; wall = true; }
+  if(ny > FIELD_MAX_Y){ ny = FIELD_MAX_Y; wall = true; }
+  if(wall && e.flipCd <= 0){ e.fleeDir *= -1; e.flipCd = 0.4; }
+
+  e.x = nx; e.y = ny;
+}
+
+function updatePlay(dt){
+  if(won){ updateWin(dt); return; }
+
+  gameTime += dt;
+  if(hintOn) hintTime += dt;
+
+  updateHero(dt);
+
+  for(let i=0;i<enemies.length;i++){
+    const e = enemies[i];
+    if(e.active && !e.dead) updateEnemy(e, dt);
+  }
+
+  let allDead = true, activeAllDead = true;
+  for(let i=0;i<enemies.length;i++){
+    const e = enemies[i];
+    if(!e.dead) allDead = false;
+    if(e.active && !e.dead) activeAllDead = false;
+  }
+  if(allDead){
+    won = true; winT = 0; winConfetti = false;
+    onWin();
+  } else if(activeAllDead){
+    spawnWave(++waveIdx);
+  }
+
+  updateParts(dt);
+}
+
+function updateWin(dt){
+  winT += dt;
+  updateParts(dt);
+
+  if(winT > 0.3 && winT < 1.1){
+    const t = (winT - 0.3) / 0.8;
+    hero.jumpY = Math.sin(t * Math.PI) * 14;
+  } else {
+    hero.jumpY = 0;
+  }
+
+  if(winT > 1.1 && !winConfetti){
+    winConfetti = true;
+    for(let i=0;i<30;i++){
+      parts.push({
+        x: rnd(0,W), y: -rnd(0,80),
+        vx: rnd(-25,25), vy: rnd(35,85),
+        life: 3, max: 3,
+        col: SKINS[i % 9].hair,
+        sz: 2, g: 18
+      });
+    }
+  }
+}
+
+function onWin(){
+  if(level >= unlocked && level < 5){
+    unlocked = level + 1;
+    localStorage.setItem('wp_unlocked', String(unlocked));
+  }
+  haptic('heavy');
+}
+
+/* ============================================================
+   8. РЕНДЕР
+   ============================================================ */
+function drawEnemy(e){
+  if(!e.active || e.dead) return;
+
+  const size = STAGE_SIZE[e.stage];
+  let ox = 0;
+  if(e.stun > 0) ox = Math.sin(e.stun * 90) * 2;
+
+  const dx = Math.round(e.x - size/2 + ox);
+  const dy = Math.round(e.y - size/2);
+
+  if(e.stage >= 2){
+    ctx.globalAlpha = 0.45 + 0.25 * Math.sin(performance.now()/180 + e.idx);
+    ring(e.x, e.y, size/2 + 5, e.accent);
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.globalAlpha = 0.22;
+  px(e.x - size/2, e.y + size/2 - 1, size, 2, '#000000');
+  ctx.globalAlpha = 1;
+
+  ctx.drawImage(e.sprite, dx, dy, size, size);
+
+  if(e.shrink > 0){
+    ctx.globalAlpha = 0.75 * (e.shrink / 0.12);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(dx, dy, size, size);
+    ctx.globalAlpha = 1;
+  }
+
+  const bw = Math.max(16, size + 2);
+  const bx = Math.round(e.x - bw/2);
+  const by = Math.round(e.y - size/2 - 11);
+
+  px(bx-1, by-1, bw+2, 5, '#120a20');
+  px(bx, by, bw, 3, '#3a2a4a');
+  const fw = Math.max(0, Math.round(bw * (e.xp / e.maxXp)));
+  px(bx, by, fw, 3, e.hair);
+  if(e.lastHit <= 0 && e.xp < e.maxXp && Math.floor(performance.now()/120) % 2 === 0){
+    px(bx, by, fw, 3, '#ffffff');
+  }
+  text(Math.ceil(e.xp), e.x, by - 6, 7, '#ffe9a0', 'center');
+}
+
+function drawHero(){
+  const frame = Math.floor(hero.walkT * 8) % 2;
+  const spr = heroSprites[frame];
+  const bob = (hero.walkT > 0 && frame === 1) ? -1 : 0;
+  const dx = Math.round(hero.x - 8);
+  const dy = Math.round(hero.y - 8 + bob - hero.jumpY);
+
+  ctx.globalAlpha = 0.25;
+  px(hero.x - 4, hero.y + 7, 9, 2, '#000000');
+  ctx.globalAlpha = 1;
+
+  ctx.drawImage(spr, dx, dy, 16, 16);
+  drawWand(dx, dy);
+}
+
+function drawWand(bx, by){
+  const face = hero.face;
+  const handX = bx + (face > 0 ? 12 : 3);
+  const handY = by + 10;
+
+  const REST = 0.9, WIND = -1.3, STRIKE_A = 0.05;
+  let ang;
+  if(hero.swing > 0){
+    const t = (0.3 - hero.swing) / 0.3;
+    if(t < 0.3)       ang = lerp(REST, WIND, t/0.3);
+    else if(t < 0.55) ang = lerp(WIND, STRIKE_A, (t-0.3)/0.25);
+    else              ang = lerp(STRIKE_A, REST, (t-0.55)/0.45);
+  } else {
+    ang = REST;
+  }
+
+  const dirX = Math.cos(ang) * face;
+  const dirY = Math.sin(ang);
+  const len = 8;
+
+  for(let i=1;i<=len;i++){
+    px(handX + dirX*i, handY + dirY*i, 1, 1, i === len ? '#ffd94a' : '#a06b3c');
+  }
+
+  if(hero.glow > 0){
+    const tx = handX + dirX*len;
+    const ty = handY + dirY*len;
+    ctx.globalAlpha = Math.min(1, hero.glow / 0.12);
+    px(tx-1, ty, 3, 1, '#fff6c0');
+    px(tx, ty-1, 1, 3, '#fff6c0');
+    px(tx, ty, 1, 1, '#ffffff');
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawHUD(){
+  px(6, 3, 130, 10, '#120a20');
+  px(7, 4, 128, 8, '#2a1a3a');
+  const ew = Math.round(128 * hero.energy / 100);
+  if(ew > 0){
+    px(7, 4, ew, 8, '#b58cff');
+    px(7, 4, ew, 2, '#e0ccff');
+  }
+  if(hero.energy >= 100){
+    const pulse = 0.6 + 0.4*Math.sin(performance.now()/140);
+    ctx.globalAlpha = pulse;
+    px(7, 4, 128, 8, '#ffd94a');
+    ctx.globalAlpha = 1;
+  }
+  text(Math.floor(hero.energy), 176, 9, 9, '#ffe9a0', 'right');
+
+  let alive = 0;
+  for(let i=0;i<enemies.length;i++) if(!enemies[i].dead) alive++;
+  text('Осталось: ' + alive, 7, 21, 9, '#e8dcff', 'left');
+
+  px(160, 15, 14, 11, '#120a20');
+  px(161, 16, 12, 9, '#6a4fd0');
+  px(161, 16, 12, 2, '#9a7fff');
+  px(164, 18, 2, 5, '#ffffff');
+  px(168, 18, 2, 5, '#ffffff');
+  hitAreas.push({x:157, y:13, w:20, h:15, action: function(){ state = 'pause'; drag.active = false; }});
+}
+
+function drawHint(){
+  if(!hintOn) return;
+  const a = 0.65 + 0.35*Math.sin(performance.now()/260);
+  ctx.globalAlpha = Math.min(1, a);
+  text('СВАЙП — ИДТИ', 90, 292, 8, '#ffffff', 'center');
+  text('ТАП — БИТЬ ПАЛОЧКОЙ', 90, 302, 8, '#ffd94a', 'center');
+  ctx.globalAlpha = 1;
+
+  const t = (performance.now()/500) % 1;
+  for(let i=0;i<3;i++){
+    ctx.globalAlpha = 0.5 * (1 - Math.abs(i - t*3)/3);
+    px(hero.x - 18 + i*4, hero.y + 12, 2, 1, '#ffffff');
+    px(hero.x + 16 - i*4, hero.y + 12, 2, 1, '#ffffff');
+  }
+  ctx.globalAlpha = 1;
+}
+
+function button(x, y, w, h, label, col, action){
+  ctx.globalAlpha = 0.45;
+  px(x+2, y+3, w, h, '#000000');
+  ctx.globalAlpha = 1;
+
+  px(x, y, w, h, '#120a20');
+  px(x+1, y+1, w-2, h-2, col);
+  px(x+1, y+1, w-2, 2, 'rgba(255,255,255,0.35)');
+  px(x+1, y+h-3, w-2, 2, 'rgba(0,0,0,0.25)');
+  text(label, x + w/2, y + h/2 + 1, 10, '#ffffff', 'center');
+  hitAreas.push({x:x, y:y, w:w, h:h, action:action});
+}
+
+function renderMenu(){
+  ctx.drawImage(bgCache[1], 0, 0);
+
+  ctx.globalAlpha = 0.35;
+  px(0, 0, W, H, '#0a0520');
+  ctx.globalAlpha = 1;
+
+  text('ВОЛШЕБНАЯ', 90, 26, 13, '#ffd94a', 'center');
+  text('ПАЛОЧКА',   90, 42, 13, '#ffd94a', 'center');
+  text('СТАРОСТЫ',  90, 60, 16, '#ff9fd8', 'center');
+
+  ctx.globalAlpha = 0.25;
+  px(90-26, 152, 52, 5, '#000000');
+  ctx.globalAlpha = 1;
+  ctx.drawImage(heroSprites[0], 90-32, 88, 64, 64);
+
+  text('Стукай волшебной палочкой,', 90, 176, 9, '#e8dcff', 'center');
+  text('пока все не исчезнут!',      90, 188, 9, '#e8dcff', 'center');
+
+  button(40, 216, 100, 28, 'ИГРАТЬ', '#6a4fd0', function(){ state = 'levels'; });
+
+  for(let i=0;i<5;i++){
+    const on = (i+1) <= unlocked;
+    px(58 + i*14, 262, 8, 8, on ? '#ffd94a' : '#2a2440');
+    if(on) px(59 + i*14, 263, 6, 6, '#ffb04a');
+  }
+  text('УРОВНЕЙ ОТКРЫТО: ' + unlocked + '/5', 90, 284, 8, '#9a8ab0', 'center');
+}
+
+function renderLevels(){
+  ctx.drawImage(bgCache[0], 0, 0);
+  ctx.globalAlpha = 0.72;
+  px(0, 0, W, H, '#0a0520');
+  ctx.globalAlpha = 1;
+
+  text('УРОВНИ', 90, 32, 12, '#ffd94a', 'center');
+
+  for(let i=0;i<5;i++){
+    const y = 54 + i*36;
+    const locked = (i+1) > unlocked;
+    if(locked){
+      px(24, y, 132, 30, '#1a1428');
+      px(25, y+1, 130, 28, '#221a33');
+      text((i+1) + '. ' + LEVEL_NAMES[i], 90, y+14, 8, '#5a4a7a', 'center');
+      text('ЗАКРЫТО', 90, y+23, 7, '#4a3a6a', 'center');
+    } else {
+      const lvl = i+1;
+      button(24, y, 132, 30, lvl + '. ' + LEVEL_NAMES[i], '#4a3fa0',
+        function(){ startGame(lvl); });
+    }
+  }
+
+  button(55, 246, 70, 24, 'НАЗАД', '#8a4a6a', function(){ state = 'menu'; });
+}
+
+function drawPause(){
+  ctx.globalAlpha = 0.62;
+  px(0, 0, W, H, '#0a0520');
+  ctx.globalAlpha = 1;
+
+  text('ПАУЗА', 90, 74, 16, '#ffd94a', 'center');
+
+  button(35, 118, 110, 28, 'ПРОДОЛЖИТЬ', '#3fa06a', function(){ state = 'play'; });
+  button(35, 154, 110, 28, 'ЗАНОВО',     '#6a4fd0', function(){ startGame(level); });
+  button(35, 190, 110, 28, 'В МЕНЮ',     '#8a4a6a', function(){ state = 'menu'; });
+}
+
+function drawWin(){
+  if(winT < 0.3) return;
+
+  ctx.globalAlpha = Math.min(1, (winT - 0.3) / 0.4);
+  px(0, 0, W, H, '#0a0520');
+  ctx.globalAlpha = 1;
+
+  if(winT > 1.1){
+    const s = Math.min(1, (winT - 1.1) / 0.4);
+    const size = Math.round(12 + 12*s);
+    ctx.globalAlpha = 0.6;
+    text('ПОБЕДА', 92, 74, size, '#7a2a8a', 'center');
+    ctx.globalAlpha = 1;
+    text('ПОБЕДА', 90, 72, size, '#ffd94a', 'center');
+    text('Все 9 врагинь исчезли!', 90, 100, 8, '#e8dcff', 'center');
+  }
+
+  if(winT > 1.5){
+    button(30, 150, 120, 28, 'ИГРАТЬ СНОВА', '#6a4fd0', function(){ startGame(level); });
+    if(level < 5 && level < unlocked){
+      const nl = level + 1;
+      button(30, 184, 120, 28, 'СЛЕДУЮЩИЙ', '#3fa06a', function(){ startGame(nl); });
+    }
+    button(30, 218, 120, 24, 'В МЕНЮ', '#8a4a6a', function(){ state = 'menu'; });
+    text('УРОВЕНЬ ' + level + ' ПРОЙДЕН', 90, 264, 8, '#ffd94a', 'center');
+  }
+}
+
+function renderGame(){
+  ctx.drawImage(bgCache[level-1], 0, 0);
+
+  const list = [];
+  for(let i=0;i<enemies.length;i++){
+    const e = enemies[i];
+    if(e.active && !e.dead) list.push(e);
+  }
+  list.sort(function(a,b){ return a.y - b.y; });
+
+  let heroDrawn = false;
+  for(let i=0;i<list.length;i++){
+    if(!heroDrawn && list[i].y > hero.y){
+      drawHero();
+      heroDrawn = true;
+    }
+    drawEnemy(list[i]);
+  }
+  if(!heroDrawn) drawHero();
+
+  drawParts();
+  drawHUD();
+  drawHint();
+
+  if(state === 'pause') drawPause();
+  if(won) drawWin();
+}
+
+function render(){
+  hitAreas.length = 0;
+  ctx.imageSmoothingEnabled = false;
+
+  if(state === 'menu')        renderMenu();
+  else if(state === 'levels') renderLevels();
+  else                        renderGame();
+}
+
+/* ============================================================
+   9. ВВОД
+   ============================================================ */
+function toCanvas(ev){
+  const r = cv.getBoundingClientRect();
+  return {
+    x: (ev.clientX - r.left) * (W / r.width),
+    y: (ev.clientY - r.top)  * (H / r.height)
+  };
+}
+function inRect(p, a){
+  return p.x >= a.x && p.x <= a.x + a.w && p.y >= a.y && p.y <= a.y + a.h;
+}
+
+cv.addEventListener('pointerdown', function(e){
+  e.preventDefault();
+  try{ cv.setPointerCapture(e.pointerId); }catch(err){}
+
+  const p = toCanvas(e);
+
+  for(let i=0;i<hitAreas.length;i++){
+    if(inRect(p, hitAreas[i])){
+      haptic('light');
+      hitAreas[i].action();
+      return;
+    }
+  }
+
+  if(state !== 'play' || won) return;
+
+  pointer.down = true;
+  pointer.sx = p.x; pointer.sy = p.y;
+  pointer.x = p.x; pointer.y = p.y;
+  pointer.dragged = false;
+  pointer.t = performance.now();
+  drag.active = false;
+}, {passive:false});
+
+cv.addEventListener('pointermove', function(e){
+  if(!pointer.down) return;
+  e.preventDefault();
+
+  const p = toCanvas(e);
+  pointer.x = p.x; pointer.y = p.y;
+
+  const dx = p.x - pointer.sx;
+  const dy = p.y - pointer.sy;
+  const d = Math.hypot(dx, dy);
+
+  if(d > 10){
+    pointer.dragged = true;
+    drag.active = true;
+    drag.dx = dx / d;
+    drag.dy = dy / d;
+  }
+}, {passive:false});
+
+function endPointer(e){
+  if(!pointer.down) return;
+  pointer.down = false;
+  drag.active = false;
+
+  if(state !== 'play' || won) return;
+
+  const dur = performance.now() - pointer.t;
+  if(!pointer.dragged && dur < 400){
+    const p = toCanvas(e);
+    handleTap(p.x, p.y);
+  }
+}
+cv.addEventListener('pointerup', endPointer);
+cv.addEventListener('pointercancel', function(){
+  pointer.down = false;
+  drag.active = false;
+});
+
+function handleTap(x, y){
+  let best = null, bd = 1e9;
+  for(let i=0;i<enemies.length;i++){
+    const e = enemies[i];
+    if(!e.active || e.dead) continue;
+    const size = Math.max(12, STAGE_SIZE[e.stage]);
+    const d = Math.hypot(e.x - x, e.y - y);
+    if(d < Math.max(13, size * 0.8) && d < bd){ bd = d; best = e; }
+  }
+  if(best) hero.target = best;
+}
+
+window.addEventListener('keydown', function(e){
+  keys[e.code] = true;
+  if(e.code === 'Space'){
+    e.preventDefault();
+    if(state === 'play' && !won){
+      let best = null, bd = 1e9;
+      for(let i=0;i<enemies.length;i++){
+        const en = enemies[i];
+        if(!en.active || en.dead) continue;
+        const d = Math.hypot(en.x-hero.x, en.y-hero.y);
+        if(d <= STRIKE_R && d < bd){ bd = d; best = en; }
+      }
+      if(best && hero.cd <= 0) strike(best);
+    }
+  }
+  if(e.code === 'Escape'){
+    if(state === 'play') state = 'pause';
+    else if(state === 'pause') state = 'play';
+  }
+});
+window.addEventListener('keyup', function(e){ keys[e.code] = false; });
+window.addEventListener('blur', function(){ keys = {}; drag.active = false; pointer.down = false; });
+
+document.addEventListener('visibilitychange', function(){
+  if(document.hidden && state === 'play') state = 'pause';
+});
+
+/* ============================================================
+   10. РАЗМЕР И ЦИКЛ
+   ============================================================ */
+function resize(){
+  const vw = Math.min(window.innerWidth,  document.documentElement.clientWidth);
+  const vh = Math.min(window.innerHeight, document.documentElement.clientHeight);
+  const s = Math.min(vw / W, vh / H);
+  cv.style.width  = Math.round(W * s) + 'px';
+  cv.style.height = Math.round(H * s) + 'px';
+}
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', function(){ setTimeout(resize, 150); });
+resize();
+
+let lastT = performance.now();
+function loop(now){
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  if(dt > 0.05) dt = 0.05;
+  if(dt < 0) dt = 0;
+
+  if(state === 'play') updatePlay(dt);
+
+  render();
+  requestAnimationFrame(loop);
+}
+
+try{
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if(tg){
+    tg.ready();
+    tg.expand();
+    if(tg.disableVerticalSwipes) tg.disableVerticalSwipes();
+    if(tg.setHeaderColor) tg.setHeaderColor('#0d0716');
+    if(tg.setBackgroundColor) tg.setBackgroundColor('#0d0716');
+  }
+}catch(e){}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
